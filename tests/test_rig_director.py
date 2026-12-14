@@ -113,7 +113,9 @@ def test_resuming_a_rejected_repair_requests_a_new_correction_and_then_caches_su
  from history_of_x.core import PipelineError
  valid=json.loads((ROOT/"assets/style/rig-demo.json").read_text())
  invalid=copy.deepcopy(valid)
- next(node for node in invalid["nodes"] if node["id"]=="treaty")["x"]=1750
+ # Moved by the plan itself, so the local reach repair may not relocate it.
+ invalid["actions"].insert(0,{"type":"move","time":0,"duration":.2,"node":"treaty","x":1750,"y":740,
+  "description":"The treaty slides away."})
  class API:
   def __init__(self,responses):self.responses=responses;self.calls=[]
   def text(self,instruction,payload,schema,**options):
@@ -144,3 +146,17 @@ def test_free_quota_fallback_is_shared_and_reuses_the_available_model():
  assert rig_director._request(api,{},"gemini-3.8-flash")=={"nodes":[]}
  assert rig_director._request(api,{},"gemini-3.8-flash")=={"nodes":[]}
  assert api.models==["gemini-3.8-flash","gemma-4-31b-it","gemma-4-31b-it"]
+
+
+def test_an_untouched_prop_out_of_reach_is_fixed_without_a_repair_request(tmp_path):
+ plan=json.loads((ROOT/"assets/style/rig-demo.json").read_text())
+ next(node for node in plan["nodes"] if node["id"]=="treaty")["x"]=1300
+ class API:
+  def __init__(self):self.calls=0
+  def text(self,*args,**options):
+   self.calls+=1
+   return copy.deepcopy(plan)
+ api=API()
+ program=rig_director.plan_scene(api,passage(),spoken(),{"assets":[],"scenes":{}},tmp_path)
+ assert api.calls==1
+ assert [r["repair"] for r in program["direction_repairs"]]==["untouched_prop_moved_into_reach"]

@@ -44,7 +44,9 @@ def test_reordered_three_scene_reply_is_mapped_and_reused_without_another_call(t
 def test_valid_siblings_survive_a_failed_physical_repair(tmp_path,monkeypatch):
  setup(monkeypatch)
  bad=spec(2)
- next(n for n in bad["nodes"] if n["id"]=="treaty")["x"]=1750
+ # A prop the plan itself moved out of reach is not repaired locally; the model must fix it.
+ bad["actions"].insert(0,{"type":"move","time":0,"duration":.2,"node":"treaty","x":1750,"y":740,
+  "description":"The treaty slides away."})
  class API:
   calls=0
   def text(self,*args,**kwargs):

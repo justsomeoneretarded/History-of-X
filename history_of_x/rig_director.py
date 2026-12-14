@@ -217,12 +217,15 @@ def plan_scene(api,scene,spoken,assets,directory,style=None,request_only=False,p
    spec=_request(api,payload,primary)
   save_json(draft_path,spec)
   try:
-   from .rig_repair import explicit_pickups
+   from .rig_repair import explicit_pickups,reachable_props
    spec,repairs=explicit_pickups(spec)
-   program=_program(spec,seconds,approved,ident,reserved,archives)
+   pickups=len(repairs)
+   spec,moves,program=reachable_props(spec,lambda plan:_program(plan,seconds,approved,ident,reserved,archives))
+   repairs=[*repairs,*moves]
    if repairs:
     program["direction_repairs"]=repairs
-    print(f"Made {len(repairs)} contact pickup(s) explicit in scene {ident}; strict animation checks passed.",flush=True)
+    if pickups:print(f"Made {pickups} contact pickup(s) explicit in scene {ident}; strict animation checks passed.",flush=True)
+    for move in moves:print(f"Moved untouched prop {move['object']} in scene {ident} from {move['from']} to {move['to']} so {move['actor']} can reach it; no model request used.",flush=True)
    save_json(target,{"spec":spec,"program":program,"feedback_id":feedback_id,"local_repairs":repairs})
    print(f'Validated articulated scene {ident}: {len(program["layers"])} layers, {len(program["events"])} executed actions; creative review pending',flush=True)
    return program
