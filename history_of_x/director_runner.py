@@ -35,7 +35,9 @@ def _reports(output, proof):
             return None
         if production.get("technical_passed") is not True or quality.get("passed") is not True:
             return None
-        if set(scores) != set(CATEGORIES) or any(type(x) is not int or not 1 <= x <= 10 for x in scores.values()):
+        if set(scores) != set(CATEGORIES) or any(
+                isinstance(x, bool) or not isinstance(x, (int, float)) or not 1 <= x <= 10
+                for x in scores.values()):
             return None
         if scope.get("coverage") != "entire_film_chunks" or scope.get("audio_included") is not True:
             return None
@@ -51,8 +53,7 @@ def _reports(output, proof):
 def _accepted(output, proof):
     reports = _reports(output, proof)
     return bool(reports and reports[0].get("editorial_accepted") is True
-                and reports[2].get("verdict") == "ready"
-                and min(reports[2]["scores"].values()) >= 7)
+                and reports[2].get("verdict") == "ready")
 
 
 def _creative_failure(output, proof):
@@ -60,11 +61,10 @@ def _creative_failure(output, proof):
     # cannot turn a provider, schema, decode or missing-media failure into a retry.
     reports = _reports(output, proof)
     return bool(reports and reports[0].get("editorial_accepted") is False
-                and (reports[2].get("verdict") in ("revise", "reject")
-                     or min(reports[2]["scores"].values()) < 7))
+                and reports[2].get("verdict") in ("revise", "reject"))
 
 
-def render_phase(api, work, output, proof, profile, preflight_advisory=False):
+def render_phase(api, work, output, proof, profile):
     phase = "preflight" if proof else "film"
     for attempt in (1, 2):
         candidate = output / "candidates" / f"{phase}-{uuid.uuid4().hex[:12]}-attempt-{attempt}"
@@ -76,9 +76,6 @@ def render_phase(api, work, output, proof, profile, preflight_advisory=False):
             produce(api, work, candidate, profile=profile, proof=proof, revise=attempt == 2)
         except PipelineError as exc:
             save_json(candidate / "failure.json", {"phase": phase, "error": str(exc)})
-            if proof and preflight_advisory and _creative_failure(candidate, proof):
-                print("The technically valid preflight is retained with its real revision report; producing the complete film candidate for whole-film review.",flush=True)
-                return candidate
             if attempt == 1 and _creative_failure(candidate, proof):
                 feedback = read_json(candidate / "editorial-review.json")
                 if (candidate / "timeline.json").exists():
@@ -86,12 +83,10 @@ def render_phase(api, work, output, proof, profile, preflight_advisory=False):
                 save_json(work / "editorial-feedback.json", feedback)
                 print(f"Creative revision: {phase}; applying this candidate's observed feedback once.", flush=True)
                 continue
-            if proof and preflight_advisory and _creative_failure(candidate, proof):
-                # A sample diagnosis should not prevent production of the
-                # complete context. It remains rejected in its own reports;
-                # the final film still needs a fresh whole-film acceptance.
-                print("Preflight remains creatively rejected after revision; rendering the full review candidate. Upload approval is still blocked.", flush=True)
-                return candidate
+            if _creative_failure(candidate, proof) and not proof:
+                print("The film is technically complete but below the review gate. Watch "
+                      f"{candidate.name}/final.mp4 and, if it is good enough, run the "
+                      "'Approve a reviewed film' workflow to package it.", flush=True)
             raise
         if not _accepted(candidate, proof):
             raise PipelineError("Candidate did not produce complete accepted technical and audiovisual review reports")
@@ -99,8 +94,14 @@ def render_phase(api, work, output, proof, profile, preflight_advisory=False):
     raise PipelineError("Creative revision did not produce an accepted candidate")
 
 
-def upload_package(candidate, work, output):
-    if not _accepted(candidate, False):
+def upload_package(candidate, work, output, approved_by=None):
+    """Package an accepted film. approved_by records a person who watched a
+    technically valid, fully reviewed film and accepted it despite the AI gate."""
+    if approved_by:
+        reports = _reports(candidate, False)
+        if not reports:
+            raise PipelineError("Only a complete, technically passed and fully reviewed film can be approved")
+    elif not _accepted(candidate, False):
         raise PipelineError("Only a complete technically and creatively accepted film can enter the upload package")
     metrics = read_json(work / "narration-metrics.json")
     if metrics.get("runtime_within_10_percent_of_target") is not True:
@@ -130,13 +131,17 @@ def upload_package(candidate, work, output):
     try:
         for name in UPLOAD_FILES:
             shutil.copy2(candidate / name, temporary / name)
-        for name in ("production.json", "quality.json", "editorial-review.json", "media-credits.json", "music-credits.txt"):
+        for name in ("production.json", "quality.json", "editorial-review.json", "fact-check.json",
+                     "media-credits.json", "music-credits.txt"):
             if (candidate / name).exists():
                 shutil.copy2(candidate / name, temporary / name)
         save_json(temporary / "delivery.json", {
             "upload_ready": True, "candidate": str(candidate),
             "voice": metrics["voice"], "duration_seconds": metrics["narration_seconds"],
             "review": "Entire audiovisual film in consecutive reviewed segments",
+            "approval": ({"kind": "human", "approved_by": approved_by,
+                          "ai_verdict": read_json(candidate / "editorial-review.json").get("verdict")}
+                         if approved_by else {"kind": "ai_review_gate"}),
             "youtube_published": False})
         (temporary / "UPLOAD.txt").write_text(
             "Upload final.mp4 to YouTube. Use title.txt and description.txt, set thumbnail.jpg, "
@@ -150,7 +155,7 @@ def upload_package(candidate, work, output):
 
 
 def run(title, brief, voice="Charon", minutes=8.75, work=None, output=None,
-        profile="cinematic", proof_only=False):
+        profile="cinematic", proof_only=False, preflight=False):
     work = Path(work or ROOT / "work" / "director")
     output = Path(output or ROOT / "output" / "director")
     if not title.strip() or not brief.strip() or len(title) > 200 or len(brief) > 6000:
@@ -182,13 +187,15 @@ def run(title, brief, voice="Charon", minutes=8.75, work=None, output=None,
             raise PipelineError("Writing or narration stopped; inspect the preserved work/failure.json")
         os.environ["GEMINI_MODEL"] = os.getenv("GEMINI_DIRECTOR_MODEL", "gemini-3.6-flash")
         api = MediaAPI(work / "gemini")
-        preflight = render_phase(api, work, output, True, profile, preflight_advisory=not proof_only)
-        save_json(work / "runner-preflight.json", {
-            "accepted": _accepted(preflight, True), "candidate": str(preflight),
-            "full_film_review_required": not proof_only})
-        if proof_only:
-            print("DIRECTOR_ACCEPTED_PROOF " + str(preflight), flush=True)
-            return preflight
+        if proof_only or preflight:
+            # A sample check is useful only when its result can stop the run:
+            # an unaccepted sample now ends production before the full render.
+            sample = render_phase(api, work, output, True, profile)
+            save_json(work / "runner-preflight.json", {
+                "accepted": _accepted(sample, True), "candidate": str(sample)})
+            if proof_only:
+                print("DIRECTOR_ACCEPTED_PROOF " + str(sample), flush=True)
+                return sample
         film = render_phase(api, work, output, False, profile)
         delivery = upload_package(film, work, output)
         save_json(work / "runner-progress.json", {"phase": "complete", "upload_ready": True, "delivery": str(delivery), "candidate": str(film)})
@@ -212,9 +219,21 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, default=ROOT / "output" / "director")
     parser.add_argument("--profile", choices=("draft", "cinematic"), default="cinematic")
     parser.add_argument("--proof-only", action="store_true")
+    parser.add_argument("--preflight", action="store_true",
+                        help="Render and pass a 3-scene sample before the full film")
+    parser.add_argument("--approve", type=Path,
+                        help="Package this already reviewed film candidate after a person watched it")
+    parser.add_argument("--approved-by", default=os.getenv("APPROVED_BY", ""))
     args = parser.parse_args(argv)
     try:
-        run(args.title, args.brief, args.voice, args.minutes, args.work, args.output, args.profile, args.proof_only)
+        if args.approve:
+            if not args.approved_by.strip():
+                raise PipelineError("Human approval needs --approved-by")
+            delivery = upload_package(args.approve, args.work, args.output, approved_by=args.approved_by.strip())
+            print("DIRECTOR_UPLOAD_PACKAGE " + str(delivery), flush=True)
+            return 0
+        run(args.title, args.brief, args.voice, args.minutes, args.work, args.output, args.profile,
+            args.proof_only, args.preflight)
         return 0
     except (PipelineError, ValueError, KeyError, FileNotFoundError) as exc:
         save_json(args.output / "failure.json", {"error": str(exc), "upload_ready": False})

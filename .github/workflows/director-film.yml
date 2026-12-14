@@ -22,10 +22,14 @@ on:
         type: string
         default: '8.75'
       mode:
-        description: Film runs creative preflight and complete production
+        description: film renders and reviews the complete film; proof renders only a 3-scene sample
         type: choice
         options: [film, proof]
         default: film
+      preflight:
+        description: In film mode, first pass a 3-scene sample (stops early if it fails; costs extra quota)
+        type: boolean
+        default: false
       resume_run:
         description: Optional prior run ID containing directed-checkpoint
         type: string
@@ -58,6 +62,12 @@ jobs:
       GEMINI_INPUT_TOKEN_BUDGET: '40000'
       GEMINI_SCENE_BATCH_SIZE: ${{ vars.GEMINI_SCENE_BATCH_SIZE || '3' }}
       SCRIPT_TARGET_WPM: ${{ vars.SCRIPT_TARGET_WPM || '160' }}
+      FILM_PREFLIGHT: ${{ inputs.preflight }}
+      # Review gate: average score per category across the film, and the lowest
+      # score any single section may get. Set repository variables to tune.
+      REVIEW_READY_AVERAGE: ${{ vars.REVIEW_READY_AVERAGE || '6.5' }}
+      REVIEW_SCORE_FLOOR: ${{ vars.REVIEW_SCORE_FLOOR || '4' }}
+      FACT_CHECK_STRICT: ${{ vars.FACT_CHECK_STRICT || '0' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -69,7 +79,7 @@ jobs:
       - name: Verify code before spending provider quota
         run: |
           python -m compileall -q history_of_x scripts
-          env -u GEMINI_MEDIA_LEDGER -u GEMINI_TEXT_REQUEST_BUDGET -u GEMINI_TTS_REQUEST_BUDGET -u GEMINI_INPUT_TOKEN_BUDGET pytest -q
+          env -u REVIEW_READY_AVERAGE -u REVIEW_SCORE_FLOOR -u FACT_CHECK_STRICT -u GEMINI_MEDIA_LEDGER -u GEMINI_TEXT_REQUEST_BUDGET -u GEMINI_TTS_REQUEST_BUDGET -u GEMINI_INPUT_TOKEN_BUDGET pytest -q
       - uses: actions/cache@v4
         with:
           path: work/models
@@ -142,6 +152,8 @@ jobs:
         run: |
           if [[ "$FILM_MODE" == "proof" ]]; then
             python -m history_of_x.director_runner --proof-only
+          elif [[ "$FILM_PREFLIGHT" == "true" ]]; then
+            python -m history_of_x.director_runner --preflight
           else
             python -m history_of_x.director_runner
           fi

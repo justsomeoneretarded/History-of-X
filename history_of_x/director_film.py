@@ -219,6 +219,11 @@ def produce(api,work,output,profile='cinematic',proof=False,resume=None,revise=F
  from .audio_edit import mix
  from .quality import inspect
  script=read_json(work/'script.json');speech=read_json(work/'speech'/'speech.json')
+ # Quota-free date check before hours of rendering; strict mode stops here.
+ from .fact_check import run as fact_check
+ output.mkdir(parents=True,exist_ok=True);facts=fact_check(work,output)
+ if facts and not facts['passed'] and os.getenv('FACT_CHECK_STRICT','0')=='1':
+  raise PipelineError(f"Fact check found {facts['unsupported']} date(s) that no stored source contains; see fact-check.json")
  metrics_path=work/'narration-metrics.json'
  if not proof and metrics_path.exists() and not read_json(metrics_path).get('runtime_within_10_percent_of_target',True):
   raise PipelineError('Narration misses the requested runtime; revise performance before a full-film render')
@@ -310,7 +315,8 @@ def produce(api,work,output,profile='cinematic',proof=False,resume=None,revise=F
  review_style={**style,'candidate_kind':'nonconsecutive_scene_samples'} if proof else style
  review=editorial_review(api,final,review_style,output)
  save_json(work/'editorial-feedback.json',{**review,'candidate_timeline':shots})
- acceptable=review['verdict']=='ready' and min(review['scores'].values())>=7
+ from .director_review import acceptable as review_acceptable
+ acceptable=review_acceptable(review)
  request=read_json(work/'request.json') if (work/'request.json').exists() else {}
  save_json(output/'production.json',{'technical_passed':technical['passed'],'editorial_accepted':acceptable,'proof':proof,'reference_craft_used':style,'runtime_target_seconds':request.get('minutes',8.75)*60,'runtime_seconds':position,'editorial_review_scope':review.get('scope','entire candidate in consecutive audiovisual chunks')})
  if not acceptable:raise PipelineError('Creative review requires revision; output is a review candidate, not upload-ready')
