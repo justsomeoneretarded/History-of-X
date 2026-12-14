@@ -7,8 +7,23 @@ A GitHub Actions pipeline for original history videos from a title and short bri
 1. Keep your free Gemini key in the repository Actions secret **GEMINI_API**.
 2. Open [Actions → Create a complete history video](https://github.com/justsomeoneretarded/History-of-X/actions/workflows/director-film.yml) and select **Run workflow**.
 3. Enter a title and short brief. **Charon** is selected by default; other Gemini voices or an automatic Puck/Charon audition are optional. The target is **8 minutes 45 seconds**.
-4. Leave **film** selected. The runner checks complete sample scenes, makes one automatic creative revision if needed, then renders and reviews the full **1080p/30fps** film.
-5. On accepted completion, download **youtube-upload-ready**. Upload **final.mp4**, use **thumbnail.jpg**, **title.txt**, **description.txt**, and add **captions.srt** as English subtitles.
+4. Leave **film** selected. The runner renders and reviews the full **1080p/30fps** film, and makes one automatic creative revision if the review gate is not met. Tick **preflight** only if you want a 3-scene sample checked first; a failed sample then stops the run before the long full render.
+5. On accepted completion, download **youtube-upload-ready**. Upload **final.mp4**, use **thumbnail.jpg**, **title.txt**, **description.txt**, and add **captions.srt** as English subtitles. Check **fact-check.json** for dates that no stored source contains.
+6. If the film finished but missed the review gate, download **review-candidates**, watch the film yourself, and if it is good enough run **Approve a reviewed film** with that run's ID. It packages the film without any Gemini requests, and records your name and the AI verdict in **delivery.json**.
+
+## Review gate
+
+Gemini watches the whole film in consecutive chunks and scores five categories from 1 to 10. A film is **ready** when:
+
+- each category's duration-weighted average across the film is at least **6.5** (`REVIEW_READY_AVERAGE`),
+- no chunk scores below **4** in any category (`REVIEW_SCORE_FLOOR`), and
+- no chunk is rejected outright.
+
+The previous rule required every chunk to score 7 or more in every category. A 9-minute film has about 30 such scores, so even a good film almost never passed. Chunk verdicts and lowest scores are still recorded in **editorial-review.json** (`chunk_verdicts`, `chunk_min_scores`). Set the repository variables above to tune the gate. An AI score is a guide, not a judgment about the audience; the approval workflow keeps a person in charge of the final call.
+
+## Fact check
+
+Before rendering, the runner checks every year in the narration (including BC/AD dates and decades) against the stored source extracts and writes **fact-check.json**. Each date is *supported* (in a cited source), *in_other_source*, or *unsupported*. It is a warning by default; set the repository variable `FACT_CHECK_STRICT` to `1` to stop before rendering when any date is unsupported. It spends no quota, and checks dates only, not names or claims.
 
 The runner does not publish to YouTube. **review-candidates** contains separate samples and rejected attempts; these are not the upload package. A provider failure or a candidate that still misses the creative threshold stops production and preserves its checkpoint. Automated checks cannot guarantee audience retention or replace judgment about the finished film.
 
@@ -61,7 +76,7 @@ Native generated video/images are not assumed to be available on the free key. T
 
 ## Local development
 
-Python 3.11–3.12, FFmpeg/ffprobe with libass, Cairo and the bundled fonts:
+Python 3.11–3.13, FFmpeg/ffprobe with libass, Cairo and the bundled fonts:
 
 ```sh
 python -m venv .venv
@@ -72,4 +87,4 @@ history-of-x-film --title 'The Entire History of Ethiopia' --brief 'An original 
 pytest -q
 ```
 
-The older `produce.yml`, archival workflows, Chatterbox references and previous validation records remain for recovery and comparison. They are not evidence that the new directed film has passed creative review. See [validation history](docs/VALIDATION.md).
+The older `produce.yml`, archival and moving-film workflows were moved to [docs/legacy-workflows](docs/legacy-workflows/) so they no longer appear in Actions. Their modules, Chatterbox references and previous validation records remain for recovery and comparison. They are not evidence that the new directed film has passed creative review. See [validation history](docs/VALIDATION.md).
