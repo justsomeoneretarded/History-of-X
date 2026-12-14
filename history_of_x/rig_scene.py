@@ -16,6 +16,16 @@ from .core import PipelineError
 from .scene_film import DEFAULT, interpolate, transform_matrix, validate_scene
 from .rig_art import CAST, EXPRESSIONS, SETTINGS, PROPS, actor_parts, background, prop_art
 
+class ReachError(PipelineError):
+ """An arm cannot reach its target. Carries the geometry so a local repair
+ can move an untouched prop instead of spending another model request."""
+ def __init__(self,message,actor,hand,time,origin,requested,limit):
+  super().__init__(message)
+  self.actor,self.hand,self.time=actor,hand,time
+  self.origin,self.requested,self.limit=tuple(origin),tuple(requested),limit
+  self.target=None
+
+
 def _matrix_text(m):
  return "matrix("+ " ".join(f"{float(x):.7f}" for x in (m[0,0],m[1,0],m[0,1],m[1,1],m[0,2],m[1,2])) +")"
 
@@ -187,12 +197,13 @@ class Scene:
    requested=(frame@target)[:2]
    limit=249.9*1.25*float(actor["node"]["scale"])
    distance=float(np.linalg.norm(requested-origin))
-   raise PipelineError(
+   raise ReachError(
     f"{actor_id}.{hand} cannot reach at {end:g}s: shoulder=({origin[0]:.1f},{origin[1]:.1f}), "
     f"target=({requested[0]:.1f},{requested[1]:.1f}), distance={distance:.1f}px, maximum={limit:.1f}px. "
     "Move the actor into reach BEFORE contact, or reposition the unheld prop in the plan. "
     "Walking horizontally cannot fix a vertical gap larger than the arm's reach. "
-    "Do not teleport a held prop or increase limb stretch.")
+    "Do not teleport a held prop or increase limb stretch.",
+    actor_id,hand,end,origin,requested,limit)
   a,b=130*stretch,120*stretch
   cosine=max(-1.,min(1.,(dist*dist-a*a-b*b)/(2*a*b)))
   elbow=(-1 if hand=="front" else 1)*math.acos(cosine)
@@ -294,7 +305,9 @@ class Scene:
     target=a.get("target")
     if target not in self.nodes:raise PipelineError(f"Reach/take target {target!r} must name one of these scene nodes: "+", ".join(self.nodes))
     point=self.target(target,end)
-    parent=self.hand(ident,hand,t,end,target_world=point)
+    try:parent=self.hand(ident,hand,t,end,target_world=point)
+    except ReachError as exc:
+     exc.target=target;raise
     if op=="take":
      if target not in self.props:raise PipelineError("Only a prop can be taken")
      self.ownership(target,parent,end)
@@ -303,7 +316,9 @@ class Scene:
     if obj not in self.props or target not in self.nodes:raise PipelineError("Place needs the held object and a target surface")
     segment=self.prop_segment(obj,t)
     if segment["parent"]!=self.actors.get(ident,{}).get("parts",{}).get("forearm_"+hand):raise PipelineError(f"The selected actor hand must hold the object before placing it: actor={ident!r}, hand={hand!r}, object={obj!r}, time={t:g}s, current_parent={segment['parent']!r}. Use an explicit take before place; reach alone does not acquire a prop.")
-    self.hand(ident,hand,t,end,target_world=self.target(target,end))
+    try:self.hand(ident,hand,t,end,target_world=self.target(target,end))
+    except ReachError as exc:
+     exc.target=target;raise
     pose=self.prop_world(obj,end)
     self.ownership(obj,"",end,pose)
    changed=[lid for lid in self.layers if lid.startswith(ident+"__")]
