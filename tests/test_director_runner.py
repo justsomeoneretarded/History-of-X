@@ -128,36 +128,66 @@ def test_one_command_routes_models_and_preserves_selected_voice(tmp_path, monkey
     monkeypatch.setenv("GEMINI_MODEL", "previous-value")
     runner.run("Ethiopia", "An original history across centuries.", "Charon",
                work=tmp_path / "work", output=tmp_path / "output")
-    assert [call[0] for call in calls] == ["writing", "proof", "film"]
+    # Film mode no longer spends quota on a sample whose result was ignored.
+    assert [call[0] for call in calls] == ["writing", "film"]
     assert calls[0][2] == "gemini-3.5-flash-lite"
     assert calls[0][1][calls[0][1].index("--voice") + 1] == "Charon"
-    assert calls[1][2] == calls[2][2] == "gemini-3.8-flash"
+    assert calls[1][2] == "gemini-3.8-flash"
     assert runner.os.environ["GEMINI_MODEL"] == "previous-value"
+    calls.clear()
+    runner.run("Ethiopia", "An original history across centuries.", "Charon",
+               work=tmp_path / "work", output=tmp_path / "output2", preflight=True)
+    assert [call[0] for call in calls] == ["writing", "proof", "film"]
 
-def test_rejected_preflight_can_inform_a_full_candidate_without_becoming_accepted(tmp_path,monkeypatch):
+def test_requested_sample_check_stops_production_when_it_fails(tmp_path,monkeypatch):
  calls=[]
  def produce(api,work,output,**options):
   calls.append(output)
   reports(output,True,ready=False)
   raise PipelineError("Creative review requires revision")
  monkeypatch.setattr(runner,"produce",produce)
- candidate=runner.render_phase(object(),tmp_path/"work",tmp_path/"output",True,"cinematic",preflight_advisory=True)
- assert len(calls)==1 and candidate==calls[-1]
- assert runner._accepted(candidate,True) is False
- with pytest.raises(PipelineError,match="complete"):
-  runner.upload_package(candidate,tmp_path/"work",tmp_path/"output")
+ monkeypatch.setattr(runner.director_script,"main",lambda args:0)
+ monkeypatch.setattr(runner,"MediaAPI",lambda directory:object())
+ with pytest.raises(PipelineError,match="Creative review"):
+  runner.run("Ethiopia","An original history.","Charon",work=tmp_path/"work",output=tmp_path/"output",preflight=True)
+ # One sample and its one revision; no full film was rendered after a failed sample.
+ assert len(calls)==2 and all("preflight" in p.name for p in calls)
  assert not (tmp_path/"output"/"upload-ready").exists()
 
 
-def test_advisory_samples_cannot_bypass_a_provider_or_full_film_failure(tmp_path,monkeypatch):
+def test_provider_failure_is_never_treated_as_a_creative_result(tmp_path,monkeypatch):
  def unavailable(api,work,output,**options):
   raise PipelineError("Provider unavailable")
  monkeypatch.setattr(runner,"produce",unavailable)
  with pytest.raises(PipelineError,match="Provider unavailable"):
-  runner.render_phase(object(),tmp_path/"work",tmp_path/"output",True,"cinematic",preflight_advisory=True)
- def rejected(api,work,output,**options):
-  reports(output,False,ready=False)
-  raise PipelineError("Creative review requires revision")
- monkeypatch.setattr(runner,"produce",rejected)
- with pytest.raises(PipelineError,match="Creative review"):
-  runner.render_phase(object(),tmp_path/"work",tmp_path/"output",False,"cinematic",preflight_advisory=True)
+  runner.render_phase(object(),tmp_path/"work",tmp_path/"output",True,"cinematic")
+
+
+def test_a_person_can_approve_a_complete_reviewed_film_below_the_ai_gate(tmp_path):
+ candidate,work,output=tmp_path/"candidate",tmp_path/"work",tmp_path/"output"
+ reports(candidate,False,ready=False)
+ package_files(candidate,work)
+ with pytest.raises(PipelineError,match="accepted"):
+  runner.upload_package(candidate,work,output)
+ destination=runner.upload_package(candidate,work,output,approved_by="channel owner")
+ delivery=read_json(destination/"delivery.json")
+ assert delivery["approval"]=={"kind":"human","approved_by":"channel owner","ai_verdict":"revise"}
+
+
+def test_approval_cannot_package_samples_partial_reviews_or_failed_media(tmp_path):
+ work,output=tmp_path/"work",tmp_path/"output"
+ sample=tmp_path/"sample";reports(sample,True,ready=False);package_files(sample,work)
+ partial=tmp_path/"partial";reports(partial,False,ready=False);package_files(partial,work)
+ report=read_json(partial/"editorial-review.json");report["scope"]["reviewed_seconds"]=30
+ save_json(partial/"editorial-review.json",report)
+ broken=tmp_path/"broken";reports(broken,False,ready=False);package_files(broken,work)
+ save_json(broken/"quality.json",{"passed":False,"video":{"width":1920,"height":1080}})
+ for candidate in (sample,partial,broken):
+  with pytest.raises(PipelineError,match="fully reviewed"):
+   runner.upload_package(candidate,work,output,approved_by="channel owner")
+ assert not (output/"upload-ready").exists()
+
+
+def test_approval_command_requires_a_named_person(tmp_path):
+ assert runner.main(["--approve",str(tmp_path/"candidate"),"--approved-by","","--output",str(tmp_path/"out")])==1
+ assert "--approved-by" in read_json(tmp_path/"out"/"failure.json")["error"]

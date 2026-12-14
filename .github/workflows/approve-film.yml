@@ -1,0 +1,75 @@
+name: Approve a reviewed film
+# Use after watching a film from a "Create a complete history video" run's
+# review-candidates artifact. It packages a technically valid, fully reviewed
+# film that the AI review gate did not accept. It spends no Gemini quota.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run ID of the "Create a complete history video" run that rendered the film
+        type: string
+        required: true
+      candidate:
+        description: Candidate folder name (for example film-ab12cd34ef56-attempt-2). Leave empty when the run has only one full film.
+        type: string
+        default: ''
+      approved_by:
+        description: Who watched the film and approves it
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  approve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CANDIDATE: ${{ inputs.candidate }}
+      APPROVED_BY: ${{ inputs.approved_by }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: python -m pip install -e .
+      - uses: actions/download-artifact@v4
+        with:
+          name: review-candidates
+          path: output/director
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: directed-checkpoint
+          path: work/director
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Package the approved film
+        run: |
+          python - <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+          root = Path("output/director/candidates")
+          name = os.environ["CANDIDATE"].strip()
+          if name:
+              if "/" in name or name.startswith("."):
+                  sys.exit("Give only the candidate folder name")
+              chosen = root / name
+          else:
+              films = sorted(p for p in root.glob("film-*") if (p / "final.mp4").exists())
+              if len(films) != 1:
+                  sys.exit("Found %d full films; enter the candidate folder name: %s"
+                           % (len(films), ", ".join(p.name for p in films) or "none"))
+              chosen = films[0]
+          print("Approving", chosen.name, flush=True)
+          sys.exit(subprocess.call([sys.executable, "-m", "history_of_x.director_runner",
+                                    "--approve", str(chosen), "--approved-by", os.environ["APPROVED_BY"]]))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: youtube-upload-ready
+          path: output/director/upload-ready
+          if-no-files-found: error
+          retention-days: 90

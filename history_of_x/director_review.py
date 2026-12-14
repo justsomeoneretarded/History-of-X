@@ -200,9 +200,54 @@ def _ranges(seconds, chunk_seconds=CHUNK_SECONDS):
     return spans
 
 
+def acceptance_policy():
+    """Film-level gate. Chunk scores from one AI reviewer are noisy, so the film
+    is judged on duration-weighted averages plus a floor that catches any single
+    badly broken section. Requiring all ~30 chunk scores to reach 7 (the old
+    rule) almost never passes, even for a decent film."""
+    try:
+        average = float(os.getenv("REVIEW_READY_AVERAGE", "6.5"))
+        floor = int(os.getenv("REVIEW_SCORE_FLOOR", "4"))
+    except ValueError as exc:
+        raise PipelineError("REVIEW_READY_AVERAGE and REVIEW_SCORE_FLOOR must be numbers") from exc
+    if not 1 <= floor <= average <= 10:
+        raise PipelineError("Review gate requires 1 <= score floor <= ready average <= 10")
+    return {"ready_average": average, "score_floor": floor,
+            "rule": "ready when every category's duration-weighted average reaches ready_average, "
+                    "no chunk scores below score_floor in any category, and no chunk is rejected"}
+
+
+def aggregate(reviewed, policy=None):
+    """Combine chunk reports into one film verdict under the acceptance policy."""
+    policy = policy or acceptance_policy()
+    weights = [max(part["end_seconds"] - part["start_seconds"], 1e-6) for part in reviewed]
+    total = sum(weights)
+    averages = {
+        name: round(sum(w * part["report"]["scores"][name] for w, part in zip(weights, reviewed)) / total, 2)
+        for name in CATEGORIES
+    }
+    minimums = {name: min(part["report"]["scores"][name] for part in reviewed) for name in CATEGORIES}
+    verdicts = [part["report"]["verdict"] for part in reviewed]
+    rejected_share = sum(w for w, v in zip(weights, verdicts) if v == "reject") / total
+    ready = (
+        "reject" not in verdicts
+        and min(averages.values()) >= policy["ready_average"]
+        and min(minimums.values()) >= policy["score_floor"]
+    )
+    verdict = "ready" if ready else "reject" if rejected_share > .5 else "revise"
+    return {"verdict": verdict, "scores": averages, "chunk_min_scores": minimums,
+            "chunk_verdicts": verdicts, "acceptance": policy,
+            "observations": [], "problems": [], "revision_priorities": []}
+
+
+def acceptable(report):
+    return isinstance(report, dict) and report.get("verdict") == "ready"
+
+
 def review(api, video, style, output):
     """Review every consecutive audiovisual chunk; resume only matching valid reports."""
     video, output = Path(video), Path(output)
+    policy = acceptance_policy()  # fail on a bad gate setting before spending quota
     output.mkdir(parents=True, exist_ok=True)
     # An old final report must not survive an interrupted or invalid new review.
     (output / "editorial-review.json").unlink(missing_ok=True)
@@ -318,20 +363,14 @@ def review(api, video, style, output):
             "checkpoint": checkpoint_path.name, "report": report,
         })
 
-    scores = {name: min(part["report"]["scores"][name] for part in reviewed) for name in CATEGORIES}
-    verdicts = [part["report"]["verdict"] for part in reviewed]
-    verdict = (
-        "ready" if all(v == "ready" for v in verdicts) and min(scores.values()) >= 7
-        else "reject" if "reject" in verdicts else "revise"
-    )
-    report = {"verdict": verdict, "scores": scores, "observations": [], "problems": [], "revision_priorities": []}
+    report = aggregate(reviewed, policy)
     for part in reviewed:
         prefix = f'[{part["start_seconds"]:.3f}–{part["end_seconds"]:.3f}s] '
         for name in ("observations", "problems", "revision_priorities"):
             report[name].extend(prefix + text for text in part["report"][name])
-        low = [name for name in CATEGORIES if part["report"]["scores"][name] < 7]
+        low = [name for name in CATEGORIES if part["report"]["scores"][name] < report["acceptance"]["score_floor"]]
         if low and not part["report"]["problems"]:
-            report["problems"].append(prefix + "Readiness threshold missed for: " + ", ".join(low))
+            report["problems"].append(prefix + "Below the score floor for: " + ", ".join(low))
     report["scope"] = {
         "coverage": "entire_film_chunks", "duration_seconds": seconds,
         "reviewed_seconds": sum(part["end_seconds"] - part["start_seconds"] for part in reviewed),

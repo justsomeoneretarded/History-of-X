@@ -132,10 +132,8 @@ def test_interruption_resumes_accepted_chunks_and_removes_old_final_report(film)
     assert [part["start"] for part in transcodes] == [0, 30, 30, 60]
 
 
-@pytest.mark.parametrize("bad_verdict,bad_score,expected", [
-    ("ready", 5, "revise"), ("revise", 8, "revise"), ("reject", 8, "reject"),
-])
-def test_one_bad_chunk_prevents_ready_and_keeps_absolute_ranges(film, bad_verdict, bad_score, expected):
+@pytest.mark.parametrize("bad_verdict,bad_score", [("ready", 3), ("reject", 8)])
+def test_one_broken_chunk_prevents_ready_and_keeps_absolute_ranges(film, bad_verdict, bad_score):
     video, output, _ = film
     bad = ready()
     bad["verdict"] = bad_verdict
@@ -143,10 +141,55 @@ def test_one_bad_chunk_prevents_ready_and_keeps_absolute_ranges(film, bad_verdic
     bad["problems"] = ["The prop transfer is incoherent at 00:42."]
     bad["revision_priorities"] = ["Stage the transfer with visible hand contact."]
     result = subject.review(FakeAPI([ready(), bad, ready()]), video, {}, output)
-    assert result["verdict"] == expected
-    assert result["scores"]["acting"] == bad_score
+    # A score under the floor, or a rejected minority chunk, means revise.
+    assert result["verdict"] == "revise"
+    assert result["chunk_min_scores"]["acting"] == bad_score
     assert result["problems"] == ["[30.000–60.000s] The prop transfer is incoherent at 00:42."]
     assert result["revision_priorities"][0].startswith("[30.000–60.000s]")
+
+
+def test_one_weaker_chunk_and_a_noisy_verdict_do_not_block_a_good_film(film):
+    video, output, _ = film
+    weaker = ready()
+    weaker["scores"]["acting"] = 5
+    weaker["verdict"] = "revise"
+    weaker["problems"] = ["The hand contact is late at 00:41."]
+    result = subject.review(FakeAPI([ready(), weaker, ready()]), video, {}, output)
+    # Durations 30, 30 and 8.25 seconds: (8*30 + 5*30 + 8*8.25) / 68.25 = 6.68.
+    assert result["scores"]["acting"] == 6.68
+    assert result["chunk_min_scores"]["acting"] == 5
+    assert result["verdict"] == "ready"
+    assert result["acceptance"] == {**subject.acceptance_policy()}
+
+
+def test_a_film_that_is_mediocre_throughout_is_not_ready(film):
+    video, output, _ = film
+    middling = ready()
+    middling["scores"] = {name: 6 for name in subject.CATEGORIES}
+    result = subject.review(FakeAPI([middling]), video, {}, output)
+    assert result["scores"]["acting"] == 6 and result["verdict"] == "revise"
+
+
+def test_mostly_rejected_film_is_rejected(film):
+    video, output, _ = film
+    rejected = ready()
+    rejected["verdict"] = "reject"
+    result = subject.review(FakeAPI([rejected, rejected, ready()]), video, {}, output)
+    assert result["verdict"] == "reject"
+
+
+def test_gate_is_configurable_and_bad_settings_fail_before_any_request(film, monkeypatch):
+    video, output, _ = film
+    weaker = ready()
+    weaker["scores"]["acting"] = 5
+    monkeypatch.setenv("REVIEW_READY_AVERAGE", "7")
+    assert subject.review(FakeAPI([ready(), weaker, ready()]), video, {}, output)["verdict"] == "revise"
+    monkeypatch.setenv("REVIEW_READY_AVERAGE", "3")
+    monkeypatch.setenv("REVIEW_SCORE_FLOOR", "5")
+    api = FakeAPI()
+    with pytest.raises(PipelineError, match="Review gate"):
+        subject.review(api, video, {}, output)
+    assert api.calls == []
 
 
 @pytest.mark.parametrize("bad_score", [True, 7.5, "8", 0, 11, None])
